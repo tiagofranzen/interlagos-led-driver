@@ -14,6 +14,7 @@
   <ItemGroup>
     <Reference Include="SimHub.Plugins"><HintPath>$(SimHubDir)SimHub.Plugins.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="GameReaderCommon"><HintPath>$(SimHubDir)GameReaderCommon.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="log4net"><HintPath>$(SimHubDir)log4net.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="SimHub.Logging"><HintPath>$(SimHubDir)SimHub.Logging.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
   <!-- Optional: copy into SimHub after building (dotnet build -p:InstallToSimHub=true) -->
