@@ -82,7 +82,7 @@ namespace Interlagos.SimHub
             "Every car as a dot in its own colour (same colours as the Hideous map). Assetto Corsa EVO: needs one full lap of your own on each track first, to learn its shape.",
             "The current flag over the whole strip, per sector where the game provides it.",
             "Sector colours as on a timing screen: purple overall best, green personal best, yellow slower, red invalid.",
-            "Your car with the rev lights: the comet turns green, yellow, red as the revs rise, and its tail grows longer.",
+            "Your car with the rev lights: the comet turns green, yellow, red as the revs rise.",
         };
 
         public Control GetWPFSettingsControl(PluginManager pluginManager)

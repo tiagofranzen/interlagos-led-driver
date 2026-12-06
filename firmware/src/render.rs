@@ -25,8 +25,6 @@ const DOT_RADIUS: f32 = 1.0;
 /// The player's car is drawn in white; the pit lane dims it.
 const PLAYER_RGB: [u8; 3] = [255, 255, 255];
 const PIT_GAIN: f32 = 0.25;
-/// Revs mode: the comet grows from `TAIL_PIXELS` at idle to this many pixels at the limiter.
-const REV_TRAIL_PIXELS: f32 = 12.0;
 /// Time constant of the smoothing applied to the rev level.
 const REV_SMOOTHING_S: f32 = 0.03;
 
@@ -341,20 +339,18 @@ fn rev_colour(level: f32) -> [u8; 3] {
     }
 }
 
-/// The player's comet in rev-light colours. The head, at the car, shows the current rev
-/// level; the trail grows with the revs and runs back through the colours to green, like
-/// the lights of a rev bar lighting up one after the other.
+/// The player's comet (same shape as in Position mode) in rev-light colours: the head, at
+/// the car, shows the current rev level and the short tail fades towards green.
 fn rev_comet(strip: &mut Strip, pos: f32, level: f32, gain: f32) {
     let n = NUM_LEDS as f32;
     let level = level.clamp(0.0, 1.0);
-    let trail = TAIL_PIXELS + level * (REV_TRAIL_PIXELS - TAIL_PIXELS);
     let x = pos * n - 0.5;
     for (i, pixel) in strip.iter_mut().enumerate() {
         let d = x - i as f32;
         // Shortest distance on the ring: positive when the pixel is behind the car.
         let d = d - n * floor(d / n + 0.5);
         let (w, at) = if d >= 0.0 {
-            let along = 1.0 - d / trail;
+            let along = 1.0 - d / TAIL_PIXELS;
             (along, level * along)
         } else {
             (1.0 + d / AHEAD_PIXELS, level)
@@ -500,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn revs_comet_grows_and_turns_from_green_to_red() {
+    fn revs_comet_turns_from_green_to_red_and_keeps_the_position_tail() {
         let drawn = |level: u8| {
             let mut scene = Scene::new();
             scene.rev = level as f32 / 255.0; // already settled
@@ -514,11 +510,10 @@ mod tests {
         let idle = drawn(0);
         let limiter = drawn(255);
         assert!(idle.iter().all(|p| p.r == 0), "idle is green only");
-        assert!(lit(&limiter).len() > lit(&idle).len(), "trail grows with the revs");
+        assert_eq!(lit(&limiter), lit(&idle), "same short comet at any rev level");
+        assert!(lit(&limiter).len() <= 4);
         let head = limiter[15]; // frame() puts the car at 0.5: the centre of pixel 15
         assert!(head.r == MAX_BRIGHTNESS && head.g == 0, "head is red at the limiter: {head:?}");
-        assert!(limiter.iter().any(|p| p.g > 0 && p.r == 0), "trail end is still green");
-        assert!(limiter.iter().any(|p| p.g > 0 && p.r > 0), "and yellow in between");
     }
 
     #[test]
