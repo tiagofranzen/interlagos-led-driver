@@ -2,7 +2,11 @@
 #![no_main]
 #![allow(async_fn_in_trait)]
 
+mod ota;
+mod ota_image;
+mod render;
 mod telemetry;
+mod tracker;
 
 use cyw43::JoinOptions;
 use cyw43_pio::{PioSpi, DEFAULT_CLOCK_DIVIDER};
@@ -11,53 +15,99 @@ use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Config, Stack, StackResources};
 use embassy_rp::bind_interrupts;
 use embassy_rp::clocks::RoscRng;
+use core::cell::RefCell;
+use embassy_rp::flash::{Blocking, Flash};
 use embassy_rp::gpio::{Level, Output};
-use embassy_rp::peripherals::{DMA_CH0, PIO0, PIO1};
+use embassy_rp::peripherals::{DMA_CH0, PIO0};
 use embassy_rp::pio::{InterruptHandler, Pio};
+use embassy_rp::watchdog::Watchdog;
 use embassy_rp::pio_programs::ws2812::{PioWs2812, PioWs2812Program};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use core::fmt::Write as _;
 
-use embassy_futures::select::{select3, Either3};
-use embassy_time::{Duration, Timer};
+use embassy_futures::select::{select3, select4, Either3, Either4};
+use embassy_time::{Duration, Instant, Ticker, Timer};
 use smart_leds::RGB8;
 use static_cell::StaticCell;
 
-use telemetry::{Telemetry, LED_TEST_PORT, MAX_PACKET_SIZE, UDP_PORT};
+use render::{Scene, Strip, MAX_BRIGHTNESS, NUM_LEDS};
+use telemetry::{Frame, LED_TEST_PORT, MAX_PACKET_SIZE, UDP_PORT};
 
 use {defmt_rtt as _, panic_probe as _};
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => InterruptHandler<PIO0>;
-    PIO1_IRQ_0 => InterruptHandler<PIO1>;
 });
 
-const WIFI_NETWORK: &str = ""; // change to your network SSID
-const WIFI_PASSWORD: &str = ""; // change to your network password
+/// WiFi credentials, injected at build time by `build.rs` from the environment
+/// or the git-ignored `firmware/wifi.env`.
+const WIFI_NETWORK: &str = env!("WIFI_NETWORK");
+const WIFI_PASSWORD: &str = env!("WIFI_PASSWORD");
+/// With no packet for this long the radio goes back to power saving. The first
+/// packet after that wakes it up again, at the cost of some extra latency.
+const IDLE_POWER_SAVE_AFTER: Duration = Duration::from_secs(10);
+/// Pause between failed WiFi join attempts.
+const JOIN_RETRY_DELAY: Duration = Duration::from_secs(2);
 
-/// Number of addressable pixels on the strip (data line on GPIO 10). Each pixel
-/// drives a group of three physical LEDs, so 90 LEDs give 30 pixels.
-const NUM_LEDS: usize = 31;
-/// Number of pixels lit behind the current position, as a fading trail.
-const TRAIL_LEN: usize = 1;
-/// Peak value of each colour channel. 90 LEDs at full white can draw over 5 A,
-/// so keep this low unless the strip has its own power supply.
-const MAX_BRIGHTNESS: u8 = 40;
-/// If no packet arrives for this long, the strip goes back to the idle display.
+/// If no frame arrives for this long, the strip goes back to the idle display.
 const TELEMETRY_TIMEOUT: Duration = Duration::from_millis(1000);
-/// Time the strip stays on (and then off) while blinking during boot.
-const BOOT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
-/// Boot blink colour. Every LED is lit, so keep it dim to limit current draw.
-const BOOT_BLINK_COLOUR: RGB8 = RGB8::new(0, 0, MAX_BRIGHTNESS / 4);
+/// The strip is redrawn this often, independent of how often frames arrive.
+const RENDER_PERIOD: Duration = Duration::from_millis(10);
+/// Time the strip stays on (and then off) while blinking the connection status.
+const BLINK_HALF_PERIOD_MS: u32 = 500;
 /// Colour of the LED lit via the LED test port. White, so it stands out.
 const TEST_LED_COLOUR: RGB8 = RGB8::new(MAX_BRIGHTNESS, MAX_BRIGHTNESS, MAX_BRIGHTNESS);
 
-/// Latest telemetry received over UDP. Only the newest sample matters, so a
-/// `Signal` (which overwrites unread values) is used instead of a queue.
-static TELEMETRY: Signal<CriticalSectionRawMutex, Telemetry> = Signal::new();
+/// Latest frame received over UDP. Only the newest matters, so a `Signal`
+/// (which overwrites unread values) is used instead of a queue.
+static FRAME: Signal<CriticalSectionRawMutex, Frame> = Signal::new();
 /// Index of the LED to light, received on the LED test port.
 static LED_TEST: Signal<CriticalSectionRawMutex, usize> = Signal::new();
+/// Signalled for every packet received, so `wifi_task` can tell busy from idle.
+static NET_ACTIVITY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Where the WiFi connection currently stands, shown on the strip.
+static NET_STATUS: Signal<CriticalSectionRawMutex, NetStatus> = Signal::new();
+
+/// Progress of the WiFi connection. Everything but `Ready` blinks the whole strip.
+#[derive(Clone, Copy, PartialEq)]
+enum NetStatus {
+    /// Starting the WiFi chip (before the first join): magenta.
+    Starting,
+    /// Joining the access point: blue.
+    Joining,
+    /// Joined, waiting for an IP address from DHCP: yellow.
+    WaitingForIp,
+    /// The last join attempt failed (wrong SSID/password or out of range): red.
+    JoinFailed,
+    /// Connected with an IP address.
+    Ready,
+}
+
+impl NetStatus {
+    /// Blink colour while not ready. Every LED is lit, so keep it dim.
+    fn colour(self) -> RGB8 {
+        let dim = MAX_BRIGHTNESS / 4;
+        match self {
+            NetStatus::Starting => RGB8::new(dim, 0, dim),
+            NetStatus::Joining => RGB8::new(0, 0, dim),
+            NetStatus::WaitingForIp => RGB8::new(dim, dim, 0),
+            NetStatus::JoinFailed | NetStatus::Ready => RGB8::new(dim, 0, 0),
+        }
+    }
+}
+
+/// Reset the board if this task stops running (the executor is stuck or a task never yields).
+/// The bootloader starts the watchdog; during an update this is also what makes a hung new
+/// image reset, and the bootloader then swaps the previous image back.
+#[embassy_executor::task]
+async fn watchdog_task(mut watchdog: Watchdog) -> ! {
+    loop {
+        watchdog.feed();
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
 
 /// Create a new instance of the CYW43 driver.
 #[embassy_executor::task]
@@ -73,14 +123,94 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
     runner.run().await
 }
 
-/// Receive telemetry packets from SimHub and publish the latest one.
+/// Keep the board on the network: join (retrying), wait for an IP, then wait for
+/// the link to drop and start over. The UDP sockets live on `stack`, so they keep
+/// working across reconnects.
+#[embassy_executor::task]
+async fn wifi_task(mut control: cyw43::Control<'static>, stack: Stack<'static>) -> ! {
+    loop {
+        NET_STATUS.signal(NetStatus::Joining);
+        while let Err(err) = control
+            .join(WIFI_NETWORK, JoinOptions::new(WIFI_PASSWORD.as_bytes()))
+            .await
+        {
+            defmt::warn!("Join failed with status={}", err.status);
+            NET_STATUS.signal(NetStatus::JoinFailed);
+            Timer::after(JOIN_RETRY_DELAY).await;
+            NET_STATUS.signal(NetStatus::Joining);
+        }
+
+        defmt::info!("Waiting for link...");
+        stack.wait_link_up().await;
+
+        defmt::info!("Waiting for DHCP...");
+        NET_STATUS.signal(NetStatus::WaitingForIp);
+        stack.wait_config_up().await;
+
+        defmt::info!("Stack is up!");
+        if let Some(config) = stack.config_v4() {
+            defmt::info!(
+                "Send telemetry to {}:{}",
+                config.address.address(),
+                UDP_PORT
+            );
+            defmt::info!(
+                "Light a single LED with: echo <index> | nc -u -w1 {} {}",
+                config.address.address(),
+                LED_TEST_PORT
+            );
+        }
+        NET_STATUS.signal(NetStatus::Ready);
+
+        // Full speed while packets flow, power saving once they stop. The radio
+        // starts in power saving, so the first packet switches it to full speed.
+        control
+            .set_power_management(cyw43::PowerManagementMode::PowerSave)
+            .await;
+        let mut fast = false;
+        loop {
+            match select3(
+                stack.wait_link_down(),
+                NET_ACTIVITY.wait(),
+                Timer::after(IDLE_POWER_SAVE_AFTER),
+            )
+            .await
+            {
+                Either3::First(()) => break,
+                Either3::Second(()) if !fast => {
+                    control
+                        .set_power_management(cyw43::PowerManagementMode::Performance)
+                        .await;
+                    fast = true;
+                    defmt::info!("Packets arriving: WiFi at full speed");
+                }
+                Either3::Second(()) => {}
+                Either3::Third(()) if fast => {
+                    control
+                        .set_power_management(cyw43::PowerManagementMode::PowerSave)
+                        .await;
+                    fast = false;
+                    defmt::info!("Idle: WiFi power saving");
+                }
+                Either3::Third(()) => {}
+            }
+        }
+        defmt::warn!("WiFi link lost, rejoining");
+        control.leave().await;
+    }
+}
+
+/// Receive frames from SimHub and publish the latest one.
 #[embassy_executor::task]
 async fn udp_task(stack: Stack<'static>) -> ! {
-    let mut rx_meta = [PacketMetadata::EMPTY; 4];
-    let mut rx_buffer = [0u8; 256];
+    // Room for a burst: after a power-save wake-up the access point delivers
+    // everything it held back at once.
+    let mut rx_meta = [PacketMetadata::EMPTY; 16];
+    let mut rx_buffer = [0u8; 2048];
     let mut tx_meta = [PacketMetadata::EMPTY; 1];
     let mut tx_buffer = [0u8; 16];
     let mut packet = [0u8; MAX_PACKET_SIZE];
+    let mut last_seq: Option<u8> = None;
 
     let mut socket = UdpSocket::new(
         stack,
@@ -90,7 +220,7 @@ async fn udp_task(stack: Stack<'static>) -> ! {
         &mut tx_buffer,
     );
     socket.bind(UDP_PORT).unwrap();
-    defmt::info!("Listening for telemetry on UDP port {}", UDP_PORT);
+    defmt::info!("Listening for frames on UDP port {}", UDP_PORT);
 
     loop {
         let (len, _sender) = match socket.recv_from(&mut packet).await {
@@ -102,11 +232,21 @@ async fn udp_task(stack: Stack<'static>) -> ! {
             }
         };
 
-        match postcard::from_bytes::<Telemetry>(&packet[..len]) {
-            Ok(sample) if sample.lap_pct.is_finite() => TELEMETRY.signal(sample),
-            Ok(_) => defmt::warn!("Ignoring packet with invalid lap position"),
-            Err(_) => defmt::warn!("Ignoring undecodable packet of {} bytes", len),
+        NET_ACTIVITY.signal(());
+        let Some(frame) = Frame::decode(&packet[..len]) else {
+            defmt::warn!("Ignoring undecodable packet of {} bytes", len);
+            continue;
+        };
+        // Drop packets that arrive late and out of order. A big step backwards
+        // means the sender restarted, so accept that.
+        if let Some(last) = last_seq {
+            let step = frame.seq.wrapping_sub(last) as i8;
+            if step <= 0 && step > -32 {
+                continue;
+            }
         }
+        last_seq = Some(frame.seq);
+        FRAME.signal(frame);
     }
 }
 
@@ -138,6 +278,7 @@ async fn led_test_task(stack: Stack<'static>) -> ! {
             }
         };
 
+        NET_ACTIVITY.signal(());
         let index = core::str::from_utf8(&packet[..len])
             .ok()
             .and_then(|text| text.trim().parse::<usize>().ok());
@@ -164,107 +305,73 @@ async fn led_test_task(stack: Stack<'static>) -> ! {
 /// What the LED strip is currently showing.
 #[derive(Clone, Copy)]
 enum Display {
-    /// Blinking the whole strip until the first packet arrives.
-    Booting { lit: bool },
-    /// Showing the car's position from the latest telemetry.
-    Position(Telemetry),
-    /// Telemetry stopped: a single dim red LED at the start/finish line.
+    /// Blinking the whole strip in the colour of the connection status.
+    Connecting(NetStatus),
+    /// Frames are arriving: the scene decides what to draw.
+    Live,
+    /// Frames stopped: a single dim red LED at the start/finish line.
     Idle,
     /// A single LED chosen via the LED test port.
     TestLed(usize),
 }
 
-enum Event {
-    Telemetry(Telemetry),
-    TestLed(usize),
-    Timeout,
-}
-
-/// Wait for the next telemetry sample or LED test command, or until `timeout`
-/// expires (`None` waits forever).
-async fn next_event(timeout: Option<Duration>) -> Event {
-    let timer = async {
-        match timeout {
-            Some(timeout) => Timer::after(timeout).await,
-            None => core::future::pending().await,
-        }
-    };
-    match select3(TELEMETRY.wait(), LED_TEST.wait(), timer).await {
-        Either3::First(sample) => Event::Telemetry(sample),
-        Either3::Second(index) => Event::TestLed(index),
-        Either3::Third(()) => Event::Timeout,
-    }
-}
-
-/// Drive the LED strip: boot blink, track position, idle, or a test LED.
+/// Drive the LED strip: connection status blink, live scene, idle, or a test LED.
+///
+/// The strip is redrawn on a fixed clock. Frames only update the scene's state,
+/// so the motion stays smooth however unevenly they arrive.
 #[embassy_executor::task]
 async fn led_task(mut leds: PioWs2812<'static, PIO0, 1, NUM_LEDS>) -> ! {
-    let mut frame = [RGB8::default(); NUM_LEDS];
-    let mut display = Display::Booting { lit: true };
+    let mut strip: Strip = [RGB8::default(); NUM_LEDS];
+    let mut scene = Scene::new();
+    let mut display = Display::Connecting(NetStatus::Starting);
+    let mut ticker = Ticker::every(RENDER_PERIOD);
+    let mut last_tick = Instant::now();
+    let mut last_frame = Instant::now();
 
     loop {
-        frame.fill(RGB8::default());
-        match display {
-            Display::Booting { lit: true } => frame.fill(BOOT_BLINK_COLOUR),
-            Display::Booting { lit: false } => {}
-            Display::Position(sample) => render_position(&mut frame, sample.lap_pct),
-            Display::Idle => frame[0] = RGB8::new(MAX_BRIGHTNESS / 4, 0, 0),
-            Display::TestLed(index) => frame[index] = TEST_LED_COLOUR,
+        match select4(FRAME.wait(), LED_TEST.wait(), NET_STATUS.wait(), ticker.next()).await {
+            Either4::First(frame) => {
+                let now = Instant::now();
+                scene.apply(&frame, now.as_millis() as u32);
+                last_frame = now;
+                display = Display::Live;
+            }
+            Either4::Second(index) => display = Display::TestLed(index),
+            // Connected: leave the status blink, but don't interrupt a live display.
+            Either4::Third(NetStatus::Ready) => {
+                if let Display::Connecting(_) = display {
+                    display = Display::Idle;
+                }
+            }
+            // Connection lost or failed: show it, even over a stale display.
+            Either4::Third(status) => display = Display::Connecting(status),
+            Either4::Fourth(()) => {
+                let now = Instant::now();
+                let dt_s = (now - last_tick).as_micros() as f32 / 1_000_000.0;
+                last_tick = now;
+                let now_ms = now.as_millis() as u32;
+                if matches!(display, Display::Live) && now - last_frame > TELEMETRY_TIMEOUT {
+                    display = Display::Idle;
+                }
+
+                strip.fill(RGB8::default());
+                match display {
+                    Display::Connecting(status) => {
+                        if (now_ms / BLINK_HALF_PERIOD_MS) % 2 == 0 {
+                            strip.fill(status.colour());
+                        }
+                    }
+                    Display::Live => {
+                        scene.step(dt_s);
+                        scene.draw(&mut strip, now_ms);
+                    }
+                    Display::Idle => strip[0] = RGB8::new(MAX_BRIGHTNESS / 4, 0, 0),
+                    Display::TestLed(index) => strip[index] = TEST_LED_COLOUR,
+                }
+                leds.write(&strip).await;
+            }
         }
-        leds.write(&frame).await;
-
-        // Only the boot blink and live telemetry change on their own. A test LED
-        // stays lit until the next command or telemetry packet.
-        let timeout = match display {
-            Display::Booting { .. } => Some(BOOT_BLINK_HALF_PERIOD),
-            Display::Position(_) => Some(TELEMETRY_TIMEOUT),
-            Display::Idle | Display::TestLed(_) => None,
-        };
-
-        display = match next_event(timeout).await {
-            Event::Telemetry(sample) => Display::Position(sample),
-            Event::TestLed(index) => Display::TestLed(index),
-            Event::Timeout => match display {
-                Display::Booting { lit } => Display::Booting { lit: !lit },
-                _ => Display::Idle,
-            },
-        };
     }
-}
-
-/// Light the pixel at `lap_pct` (0.0 to 1.0) with a fading trail behind it, and
-/// let the next pixel ahead glow up as the position approaches it.
-///
-/// Everything is a function of the exact (fractional) position, so nothing jumps
-/// when the position crosses into the next pixel:
-/// - the pixel ahead rises from dark to full brightness as the position arrives,
-/// - the head and trail pixels fade as the position moves away from them, and
-///   the last trail pixel fades out completely.
-///
-/// Brightness follows a squared curve. Perceived brightness is non-linear, so a
-/// linear fade makes the tail look like it stays bright; a squared fade looks
-/// like an even fade.
-fn render_position(frame: &mut [RGB8; NUM_LEDS], lap_pct: f32) {
-    let position = lap_pct.clamp(0.0, 1.0) * NUM_LEDS as f32;
-    let head = (position as usize).min(NUM_LEDS - 1);
-    // How far the position has progressed through the head pixel, 0.0 ..= 1.0.
-    let progress = (position - head as f32).clamp(0.0, 1.0);
-
-    // Head and trail: a pixel `i` pixels behind the head is `i + progress` pixels
-    // behind the position. Brightness reaches zero at `steps` pixels distance.
-    let steps = (TRAIL_LEN + 1) as f32;
-    for i in 0..=TRAIL_LEN {
-        // Trail wraps around the end of the strip.
-        let index = (head + NUM_LEDS - i) % NUM_LEDS;
-        let remaining = ((steps - (i as f32 + progress)) / steps).max(0.0);
-        let level = (MAX_BRIGHTNESS as f32 * remaining * remaining) as u8;
-        frame[index] = RGB8::new(0, level, 0);
-    }
-
-    // Pixel ahead of the head, wrapping from the end of the strip to the start.
-    let ahead = (head + 1) % NUM_LEDS;
-    let level = (MAX_BRIGHTNESS as f32 * progress * progress) as u8;
-    frame[ahead] = RGB8::new(0, level, 0);
 }
 
 #[embassy_executor::main]
@@ -273,6 +380,16 @@ async fn main(spawner: Spawner) {
 
     let peripherals = embassy_rp::init(Default::default());
     defmt::debug!("Peripherals initialised successfully.");
+
+    // The bootloader leaves its watchdog running: take it over right away.
+    let mut watchdog = Watchdog::new(peripherals.WATCHDOG);
+    watchdog.start(Duration::from_secs(8));
+    spawner.spawn(watchdog_task(watchdog)).unwrap();
+
+    static FLASH: StaticCell<ota::SharedFlash> = StaticCell::new();
+    let flash = FLASH.init(Mutex::<NoopRawMutex, _>::new(RefCell::new(
+        Flash::<_, Blocking, { ota::FLASH_SIZE }>::new_blocking(peripherals.FLASH),
+    )));
 
     let fw = include_bytes!("../cyw43-firmware/43439A0.bin");
     let clm = include_bytes!("../cyw43-firmware/43439A0_clm.bin");
@@ -283,7 +400,7 @@ async fn main(spawner: Spawner) {
     //let fw = unsafe { core::slice::from_raw_parts(0x10100000 as *const u8, 230321) };
     //let clm = unsafe { core::slice::from_raw_parts(0x10140000 as *const u8, 4752) };
 
-    // LED strip on PIO1 (PIO0 is used by the Wi-Fi chip) with its own DMA channel.
+    // LED strip on state machine 1 of PIO0 (state machine 0 is used by the Wi-Fi chip), with its own DMA channel.
     let mut pio0 = Pio::new(peripherals.PIO0, Irqs);
     let ws2812_program = PioWs2812Program::new(&mut pio0.common);
     let mut leds = PioWs2812::<_, 1, NUM_LEDS>::new(
@@ -294,7 +411,7 @@ async fn main(spawner: Spawner) {
         &ws2812_program,
     );
     let mut frame = [RGB8::default(); NUM_LEDS];
-    frame.fill(BOOT_BLINK_COLOUR);
+    frame.fill(NetStatus::Starting.colour());
     leds.write(&frame).await;
     spawner.spawn(led_task(leds)).unwrap();
 
@@ -318,9 +435,6 @@ async fn main(spawner: Spawner) {
     spawner.spawn(cyw43_task(runner)).unwrap();
 
     control.init(clm).await;
-    control
-        .set_power_management(cyw43::PowerManagementMode::Performance)
-        .await;
 
     let config = Config::dhcpv4(Default::default());
     // Use static IP configuration instead of DHCP
@@ -335,7 +449,7 @@ async fn main(spawner: Spawner) {
     let seed = rng.next_u64();
 
     // Init network stack
-    static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<6>> = StaticCell::new();
     let (stack, runner) = embassy_net::new(
         net_device,
         config,
@@ -345,34 +459,10 @@ async fn main(spawner: Spawner) {
 
     spawner.spawn(net_task(runner)).unwrap();
 
-    while let Err(err) = control
-        .join(WIFI_NETWORK, JoinOptions::new(WIFI_PASSWORD.as_bytes()))
-        .await
-    {
-        defmt::info!("Join failed with status={}", err.status);
-    }
-
-    defmt::info!("Waiting for link...");
-    stack.wait_link_up().await;
-
-    defmt::info!("Waiting for DHCP...");
-    stack.wait_config_up().await;
-
-    // And now we can use it!
-    defmt::info!("Stack is up!");
-    if let Some(config) = stack.config_v4() {
-        defmt::info!(
-            "Send telemetry to {}:{}",
-            config.address.address(),
-            UDP_PORT
-        );
-        defmt::info!(
-            "Light a single LED with: echo <index> | nc -u -w1 {} {}",
-            config.address.address(),
-            LED_TEST_PORT
-        );
-    }
-
+    // The sockets only need the stack, not a connection, so start them now and
+    // let `wifi_task` bring the network up (and back up after a drop).
     spawner.spawn(udp_task(stack)).unwrap();
     spawner.spawn(led_test_task(stack)).unwrap();
+    spawner.spawn(ota::ota_task(stack, flash)).unwrap();
+    spawner.spawn(wifi_task(control, stack)).unwrap();
 }

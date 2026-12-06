@@ -2,5 +2,8 @@
 target = "thumbv6m-none-eabi"
 
 [target.thumbv6m-none-eabi]
-runner = "probe-rs run --chip RP2040 --log-format=oneline" 
-# runner = "picotool load --update --verify --execute -t elf"
+# `cargo run --release` installs the application: over WiFi when OTA_HOST is set,
+# otherwise by USB (board in BOOTSEL mode). See ../scripts/run.sh.
+runner = "../scripts/run.sh"
+# With a debug probe instead (also gives defmt logs):
+# runner = "probe-rs run --chip RP2040 --log-format=oneline"

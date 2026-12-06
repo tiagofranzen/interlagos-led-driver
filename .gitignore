@@ -1,3 +1,13 @@
 # Rust build output
 target/
 .idea/
+# SimHub plugin build output
+simhub-plugin/bin/
+simhub-plugin/obj/
+
+# WiFi credentials, read by firmware/build.rs
+firmware/wifi.env
+
+# Built images (scripts/build.sh)
+build/
+bootloader/target/

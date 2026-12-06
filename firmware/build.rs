@@ -13,7 +13,34 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 
+/// Read `WIFI_NETWORK`, `WIFI_PASSWORD` and `OTA_TOKEN` from the environment,
+/// falling back to the git-ignored `wifi.env` file (`KEY=value` lines), and hand
+/// them to the compiler so the firmware can use `env!`. Keeps secrets out of the source.
+fn wifi_credentials() {
+    println!("cargo:rerun-if-changed=wifi.env");
+    println!("cargo:rerun-if-env-changed=WIFI_NETWORK");
+    println!("cargo:rerun-if-env-changed=WIFI_PASSWORD");
+    println!("cargo:rerun-if-env-changed=OTA_TOKEN");
+
+    let file = std::fs::read_to_string("wifi.env").unwrap_or_default();
+    for key in ["WIFI_NETWORK", "WIFI_PASSWORD", "OTA_TOKEN"] {
+        let from_file = file.lines().find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == key).then(|| v.trim().trim_matches('"').to_string())
+        });
+        let value = env::var(key).ok().or(from_file).unwrap_or_else(|| {
+            panic!("{key} is not set: export it or add `{key}=...` to firmware/wifi.env (see wifi.env.example)")
+        });
+        if key == "OTA_TOKEN" && !(1..=32).contains(&value.len()) {
+            panic!("OTA_TOKEN must be 1 to 32 bytes long");
+        }
+        println!("cargo:rustc-env={key}={value}");
+    }
+}
+
 fn main() {
+    wifi_credentials();
+
     // Put `memory.x` in our output directory and ensure it's
     // on the linker search path.
     let out = &PathBuf::from(env::var_os("OUT_DIR").unwrap());
