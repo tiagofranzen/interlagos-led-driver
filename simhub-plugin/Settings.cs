@@ -51,10 +51,10 @@ namespace Interlagos.SimHub
         // ------------------------------------------------------------------ left menu
         public string LeftMenuTitle => "Interlagos LED";
 
-        // Drawn in code so no image resource is needed: a ring of lights with the car in the middle (even-odd fill).
-        const string IconPath =
-            "M12,2 A10,10 0 1 0 12,22 A10,10 0 1 0 12,2 Z M12,5.5 A6.5,6.5 0 1 1 12,18.5 A6.5,6.5 0 1 1 12,5.5 Z " +
-            "M12,10 A2,2 0 1 0 12,14 A2,2 0 1 0 12,10 Z";
+        // Drawn in code so no image resource is needed: the Interlagos outline (anticlockwise, Senna S top right,
+        // Ferradura left, Bico de Pato in the middle) in blue, with a white dot on the start/finish line.
+        const string TrackPath =
+            "M19,19.5 L20.5,12 L21,8.5 L18.5,7 L20,4.5 L11,3.5 L5,5 L3,8.5 L5,11.5 L8.5,12 L9.5,15 L7,18 L10,19.5 L13,18.5 L15,17 L14.5,14.5 L17,13 L18.5,16 Z";
 
         public ImageSource PictureIcon
         {
@@ -62,7 +62,10 @@ namespace Interlagos.SimHub
             {
                 var g = new DrawingGroup();
                 g.Children.Add(new GeometryDrawing(Brushes.Transparent, null, new RectangleGeometry(new Rect(0, 0, 24, 24))));   // fixed 24x24 frame
-                g.Children.Add(new GeometryDrawing(new SolidColorBrush(Color.FromRgb(0x2E, 0x8B, 0xFF)), null, Geometry.Parse(IconPath)));
+                var pen = new Pen(new SolidColorBrush(Color.FromRgb(0x2E, 0x8B, 0xFF)), 1.7)
+                { LineJoin = PenLineJoin.Round, StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+                g.Children.Add(new GeometryDrawing(null, pen, Geometry.Parse(TrackPath)));
+                g.Children.Add(new GeometryDrawing(Brushes.White, null, new EllipseGeometry(new Point(19, 19.5), 2, 2)));
                 var img = new DrawingImage(g);
                 img.Freeze();
                 return img;
