@@ -339,24 +339,19 @@ fn rev_colour(level: f32) -> [u8; 3] {
     }
 }
 
-/// The player's comet (same shape as in Position mode) in rev-light colours: the head, at
-/// the car, shows the current rev level and the short tail fades towards green.
+/// The player's comet (same shape as in Position mode) in the rev-light colour for the
+/// current rev level, head and tail alike (the tail only fades in brightness).
 fn rev_comet(strip: &mut Strip, pos: f32, level: f32, gain: f32) {
     let n = NUM_LEDS as f32;
-    let level = level.clamp(0.0, 1.0);
+    let colour = rev_colour(level.clamp(0.0, 1.0));
     let x = pos * n - 0.5;
     for (i, pixel) in strip.iter_mut().enumerate() {
         let d = x - i as f32;
         // Shortest distance on the ring: positive when the pixel is behind the car.
         let d = d - n * floor(d / n + 0.5);
-        let (w, at) = if d >= 0.0 {
-            let along = 1.0 - d / TAIL_PIXELS;
-            (along, level * along)
-        } else {
-            (1.0 + d / AHEAD_PIXELS, level)
-        };
+        let w = if d >= 0.0 { 1.0 - d / TAIL_PIXELS } else { 1.0 + d / AHEAD_PIXELS };
         if w > 0.0 {
-            add(pixel, rev_colour(at), w * w * gain);
+            add(pixel, colour, w * w * gain);
         }
     }
 }
