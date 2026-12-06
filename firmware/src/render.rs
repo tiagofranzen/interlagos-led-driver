@@ -28,6 +28,10 @@ const PIT_GAIN: f32 = 0.25;
 
 pub type Strip = [RGB8; NUM_LEDS];
 
+/// Scenes are composed at full 8-bit scale; `Scene::draw` then scales the result to
+/// `MAX_BRIGHTNESS` with temporal dithering (see `Scene::quantise`).
+const FULL_SCALE: f32 = 255.0;
+
 #[derive(Clone, Copy)]
 struct CarSlot {
     id: u8,
@@ -62,6 +66,8 @@ pub struct Scene {
     lap_status: SectorStatus,
     cars: [CarSlot; MAX_CARS],
     epoch: u8,
+    /// Rounding error carried from frame to frame for each channel (temporal dithering).
+    residual: [[f32; 3]; NUM_LEDS],
 }
 
 impl Scene {
@@ -79,6 +85,7 @@ impl Scene {
             lap_status: SectorStatus::None,
             cars: [EMPTY_SLOT; MAX_CARS],
             epoch: 0,
+            residual: [[0.0; 3]; NUM_LEDS],
         }
     }
 
@@ -155,7 +162,8 @@ impl Scene {
         }
     }
 
-    pub fn draw(&self, strip: &mut Strip, now_ms: u32) {
+    /// Draw the scene into `strip`, which must be all black.
+    pub fn draw(&mut self, strip: &mut Strip, now_ms: u32) {
         match self.mode {
             Mode::Position => {}
             Mode::Field => {
@@ -168,6 +176,27 @@ impl Scene {
         }
         let gain = if self.in_pit { PIT_GAIN } else { 1.0 };
         splat(strip, self.player.position(), PLAYER_RGB, gain, TAIL_PIXELS, AHEAD_PIXELS);
+        self.quantise(strip);
+    }
+
+    /// Scale the full-range picture down to `MAX_BRIGHTNESS`. With only 40 levels per
+    /// channel a slow fade would move in visible steps, so the rounding error of each
+    /// channel is carried into the next frame: at the 100 Hz render clock the eye
+    /// averages the flicker between two levels into the in-between brightness.
+    fn quantise(&mut self, strip: &mut Strip) {
+        for (pixel, residual) in strip.iter_mut().zip(self.residual.iter_mut()) {
+            let channels = [&mut pixel.r, &mut pixel.g, &mut pixel.b];
+            for (channel, error) in channels.into_iter().zip(residual.iter_mut()) {
+                if *channel == 0 {
+                    *error = 0.0; // black stays black: no ghost left behind the comet
+                    continue;
+                }
+                let exact = *channel as f32 * MAX_BRIGHTNESS as f32 / FULL_SCALE + *error;
+                let level = floor(exact + 0.0001).clamp(0.0, MAX_BRIGHTNESS as f32);
+                *error = (exact - level).clamp(0.0, 1.0);
+                *channel = level as u8;
+            }
+        }
     }
 
     /// Sector (0-based) a lap fraction belongs to.
@@ -283,9 +312,9 @@ fn fill(strip: &mut Strip, rgb: [u8; 3], gain: f32) {
     }
 }
 
-/// Add `rgb` at `gain` (0.0 ..= 1.0 of MAX_BRIGHTNESS) to a pixel, saturating.
+/// Add `rgb` at `gain` (0.0 ..= 1.0 of full scale) to a pixel, saturating.
 fn add(pixel: &mut RGB8, rgb: [u8; 3], gain: f32) {
-    let scale = gain.clamp(0.0, 1.0) * MAX_BRIGHTNESS as f32 / 255.0;
+    let scale = gain.clamp(0.0, 1.0);
     let level = |channel: u8| (channel as f32 * scale + 0.5) as u8;
     pixel.r = pixel.r.saturating_add(level(rgb[0]));
     pixel.g = pixel.g.saturating_add(level(rgb[1]));
@@ -342,8 +371,9 @@ mod tests {
             previous = now;
         }
         // 0.0005 of a lap is 0.0155 px; the steepest slope of the squared fade
-        // is 2 / tail, so a pixel changes by well under 2 levels per step.
-        assert!(worst <= 2, "pixel jumped by {worst}");
+        // is 2 / ahead (2 per px) = 0.031 px * 2 * 255 = 8 levels at full scale,
+        // about 1.3 levels once scaled to MAX_BRIGHTNESS.
+        assert!(worst <= 9, "pixel jumped by {worst}");
     }
 
     #[test]
@@ -351,7 +381,7 @@ mod tests {
         for i in 0..NUM_LEDS {
             let mut s = strip();
             splat(&mut s, (i as f32 + 0.5) / NUM_LEDS as f32, PLAYER_RGB, 1.0, TAIL_PIXELS, AHEAD_PIXELS);
-            assert_eq!(s[i].g, MAX_BRIGHTNESS, "pixel {i} at its centre");
+            assert_eq!(s[i].g, 255, "pixel {i} at its centre");
         }
     }
 
@@ -420,5 +450,24 @@ mod tests {
         scene.draw(&mut off, 400);
         assert!(lit(&on).len() >= NUM_LEDS - 1);
         assert!(lit(&off).len() <= 4, "only the player comet remains");
+    }
+
+    /// A brightness between two output levels must come out as the right average over time,
+    /// and black must stay black.
+    #[test]
+    fn dithering_averages_to_the_exact_level() {
+        let mut scene = Scene::new();
+        let frames = 2000;
+        let mut total = 0u32;
+        for _ in 0..frames {
+            let mut s = strip();
+            s[5].g = 128; // 128 / 255 * 40 = 20.078 levels
+            scene.quantise(&mut s);
+            assert!(s[5].g == 20 || s[5].g == 21);
+            assert_eq!(s[6], RGB8::default());
+            total += s[5].g as u32;
+        }
+        let average = total as f32 / frames as f32;
+        assert!((average - 20.078).abs() < 0.01, "average {average}");
     }
 }
