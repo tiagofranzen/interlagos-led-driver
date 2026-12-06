@@ -1,7 +1,7 @@
 # Interlagos LED — SimHub plugin
 
 Sends one UDP frame per SimHub update (about 60 per second) to the Pico W that drives the LED strip.
-The frame layout is defined in `../firmware/src/telemetry.rs` (version 2); `Frame.cs` is its C# encoder. Change both together.
+The frame layout is defined in `../firmware/src/telemetry.rs` (version 3); `Frame.cs` is its C# encoder. Change both together.
 
 **Not compiled yet.** It was written without a C# compiler or the SimHub DLLs. Build it on the PC and fix whatever the compiler finds.
 
@@ -16,7 +16,7 @@ Restart SimHub, enable "Interlagos LED" in Settings > Plugins, then open "Interl
 
 ## Settings page
 
-- **Mode**: Position, All cars, Flags, Sector times. Takes effect at once.
+- **Mode**: Position, All cars, Flags, Sector times, Rev lights. Takes effect at once.
 - **Pico address / port**: default `192.168.178.198:5005`. Give the Pico a fixed address in the router.
 - **What this game provides**: which values the current game really delivers (see below).
 
@@ -30,6 +30,7 @@ Settings are saved by SimHub (`PluginsData\Common`, name `InterlagosLedPlugin`).
 | All cars | `Opponents[]`: `TrackPositionPercent`, `IsPlayer`, `IsCarInPit`/`IsCarInPitLane`, `CarNumber`, `Name`, `CarClass`, `CarClassColor` | Colours: `CarColours.cs` (mirrored in Hideous-dashboard). Cars in the pits are left out; at most 32 cars (nearest to you). |
 | All cars, AC EVO | Shared memory `Graphics.car_coordinates`, `active_cars` (and `car_ids`, `focused_car_id_*`, `player_car_id_*` when present) | SimHub lists only the player in EVO. The track shape is learned from your own laps (1000 bins, saved per track), so **one full lap on each track is needed first**. |
 | Flags | `Flag_Red/Black/Yellow/Blue/Checkered/White/Green`, `Flag_Name` | Priority red, black, safety car, VSC, yellow, blue, checkered, white, green. Safety car / VSC come from words in `Flag_Name` (logged once per value). Per-sector yellow only if the game's raw block has `globalYellow1..3` (ACC); otherwise yellow covers all sectors. |
+| Rev lights | `CarSettings_CurrentDisplayedRPMPercent` (0-100, SimHub's rev bar), else `Rpms` / `MaxRpm` | Your comet in rev-light colours: head shows the current level (green, yellow, red), the tail grows from 2 to 12 pixels and runs back to green. |
 | Sector times | `CurrentSectorIndex`, `Sector1..3Time`, `Sector1..3LastLapTime`, `Sector1..3BestTime`, `LastLapTime`, `BestLapTime`, `SessionFastestLapTime`, `IsLapValid`/`LapInvalidated`, opponents' `BestSector1..3`, `BestLapTime` | Purple = best of everyone, green = personal best, yellow = slower, red = invalid lap. Previous lap's colours stay lit while sector 1 is driven. |
 
 Sector boundaries (where sector 2 and 3 start) are not a SimHub property: they are learned from where `CurrentSectorIndex` changes, saved per track, so the first lap on a track is the only blind one.

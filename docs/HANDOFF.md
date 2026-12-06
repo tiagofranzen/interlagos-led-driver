@@ -30,7 +30,7 @@ Last updated 2026-12-06. Read `CLAUDE.md` for layout and rules.
 2. **PC: firmware credentials.** Create `firmware/wifi.env` (copy `wifi.env.example`; it is git-ignored). Needs the Rust target: `rustup target add thumbv6m-none-eabi`.
 3. **Flash**: board in BOOTSEL, `scripts/first-flash.sh` (needs `rustup target add thumbv6m-none-eabi`, `rustup component add llvm-tools`, python3). Watch the strip: blue, yellow, then dim red LED 0 means it is on the network. Later updates: `scripts/ota.sh <ip>`.
 4. **Find the IP** (router's device list, or `nmap -sn 192.168.178.0/24`), confirm with `echo 3 | nc -u -w1 <ip> 5006` (LED 3 lights and a reply comes back). Give the Pico a fixed address in the router and put it on the plugin page.
-5. **Test without a game:** `cd sender && cargo run -- <ip> --mode position` (then `field`, `flags`, `sectors`). Check motion is smooth; tune `TAU_S` in `tracker.rs`, `TAIL_PIXELS` in `render.rs`.
+5. **Test without a game:** `cd sender && cargo run -- <ip> --mode position` (then `field`, `flags`, `sectors`, `revs`). Check motion is smooth; tune `TAU_S` in `tracker.rs`, `TAIL_PIXELS` in `render.rs`.
 6. **Each game** (AC, AC EVO, iRacing, AC Rally): open the plugin page, copy "What this game provides", and fix what is missing. In AC EVO drive one full lap per track before All cars works.
 7. Commit in both repos (this one and Hideous-dashboard).
 

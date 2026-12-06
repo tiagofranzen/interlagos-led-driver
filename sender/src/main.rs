@@ -4,7 +4,7 @@
 //! expects from SimHub, so the LED strip can be tested without running a game.
 //!
 //! Usage: interlagos-telemetry-sender <pico-ip> [--mode MODE] [--port N] [--rate HZ] [--lap-time SECS]
-//! Modes: position (default), field, flags, sectors.
+//! Modes: position (default), field, flags, sectors, revs.
 
 // Single source of truth for the packet format, shared with the firmware. The
 // smoothing and rendering modules come along so `cargo test` here covers them.
@@ -49,6 +49,7 @@ enum SimMode {
     Field,
     Flags,
     Sectors,
+    Revs,
 }
 
 struct Options {
@@ -64,7 +65,7 @@ fn usage() -> ! {
     eprintln!(
         "Usage: interlagos-telemetry-sender <pico-ip> [--mode MODE] [--port N] [--rate HZ] [--lap-time SECS]"
     );
-    eprintln!("  --mode      position (default), field, flags or sectors");
+    eprintln!("  --mode      position (default), field, flags, sectors or revs");
     eprintln!("  --port      UDP port on the Pico (default {UDP_PORT})");
     eprintln!("  --rate      packets per second (default 60)");
     eprintln!("  --lap-time  simulated lap time in seconds (default 70)");
@@ -92,6 +93,7 @@ fn parse_args() -> Options {
                     "field" => SimMode::Field,
                     "flags" => SimMode::Flags,
                     "sectors" => SimMode::Sectors,
+                    "revs" => SimMode::Revs,
                     other => {
                         eprintln!("Unknown mode: {other}");
                         usage();
@@ -201,6 +203,13 @@ fn build_frame(mode: SimMode, seq: u8, driver: &Driver, lap_time_s: f32, t_s: f3
             }
             Payload::Sectors { sectors, lap: if sector == 2 { result } else { SectorStatus::None } }
         }
+        SimMode::Revs => {
+            // Rev lights follow the speed profile: up on the straights, down in the corners,
+            // with a short run at the limiter at the top.
+            let wave = (driver.speed_kmh() - MIN_SPEED_KMH * driver.speed_scale)
+                / ((MAX_SPEED_KMH - MIN_SPEED_KMH) * driver.speed_scale);
+            Payload::Revs(((wave.clamp(0.0, 1.0) * 1.1).min(1.0) * 255.0) as u8)
+        }
     };
     Frame {
         seq,
@@ -243,6 +252,7 @@ fn main() {
             SimMode::Field => "field",
             SimMode::Flags => "flags",
             SimMode::Sectors => "sectors",
+            SimMode::Revs => "revs",
         },
         options.rate_hz,
         options.lap_time_s
@@ -322,7 +332,7 @@ mod tests {
     #[test]
     fn every_simulated_mode_fits_in_one_packet_and_decodes() {
         let driver = Driver::new(70.0);
-        for mode in [SimMode::Position, SimMode::Field, SimMode::Flags, SimMode::Sectors] {
+        for mode in [SimMode::Position, SimMode::Field, SimMode::Flags, SimMode::Sectors, SimMode::Revs] {
             let frame = build_frame(mode, 1, &driver, 70.0, 5.0);
             let mut buffer = [0u8; MAX_PACKET_SIZE];
             let len = frame.encode(&mut buffer);

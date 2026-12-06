@@ -29,6 +29,7 @@
 //!   `u16` lap fraction * 65535, `u8` r, `u8` g, `u8` b. The player is not listed.
 //! * `Flags`: `u8` [`Flag`], `u8` bit mask of sectors under yellow (bit 0 = sector 1).
 //! * `Sectors`: three `u8` [`SectorStatus`] (sector 1..3), then one for the lap.
+//! * `Revs`: `u8` rev-light level, 0 = lights off, 255 = every light lit (the car's own rev bar).
 //!
 //! Colours are chosen by the plugin (the Hideous dashboard map uses the same
 //! palette), so the Pico never needs to know about cars or classes.
@@ -51,7 +52,7 @@ pub const UDP_PORT: u16 = 5005;
 /// stays lit until another index or a telemetry packet arrives.
 pub const LED_TEST_PORT: u16 = 5006;
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 /// Most cars one `Field` packet can carry.
 pub const MAX_CARS: usize = 32;
 pub const HEADER_LEN: usize = 21;
@@ -69,6 +70,8 @@ pub enum Mode {
     Flags,
     /// Sector times in timing-screen colours.
     Sectors,
+    /// The player's comet in rev-light colours (green, yellow, red).
+    Revs,
 }
 
 impl Mode {
@@ -78,6 +81,7 @@ impl Mode {
             1 => Mode::Field,
             2 => Mode::Flags,
             3 => Mode::Sectors,
+            4 => Mode::Revs,
             _ => return None,
         })
     }
@@ -156,6 +160,8 @@ pub enum Payload {
     Field(Vec<Car, MAX_CARS>),
     Flags { flag: Flag, sector_yellow: u8 },
     Sectors { sectors: [SectorStatus; 3], lap: SectorStatus },
+    /// Rev-light level, 0 ..= 255.
+    Revs(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,6 +231,7 @@ impl Frame {
                     lap: SectorStatus::from_u8(s[3]),
                 }
             }
+            Mode::Revs => Payload::Revs(*rest.first()?),
         };
         let start = |v: u16| (v != 0).then(|| u16_to_pct(v));
         Some(Frame {
@@ -261,6 +268,7 @@ impl Frame {
             Payload::Sectors { sectors, lap } => {
                 (3, sectors.iter().chain([lap]).map(|s| *s as u8).collect())
             }
+            Payload::Revs(level) => (4, vec![*level]),
         };
         let mut v = std::vec::Vec::with_capacity(HEADER_LEN + payload.len());
         v.extend_from_slice(&[PROTOCOL_VERSION, mode, self.seq, self.in_pit as u8]);
@@ -320,7 +328,7 @@ pub mod tests {
         let mut buf = [0u8; MAX_PACKET_SIZE];
         let n = frame(Payload::Position).encode(&mut buf);
         assert_eq!(n, HEADER_LEN);
-        assert_eq!(&buf[..6], &[2, 0, 9, 1, 0xD5, 0x10]); // 4309 = 0x10D5
+        assert_eq!(&buf[..6], &[3, 0, 9, 1, 0xD5, 0x10]); // 4309 = 0x10D5
         assert_eq!(&buf[6..10], &0.25f32.to_le_bytes());
         assert_eq!(&buf[10..14], &123.5f32.to_le_bytes());
         assert_eq!(&buf[14..17], &[7, 1, 3]);
@@ -339,6 +347,7 @@ pub mod tests {
                 sectors: [SectorStatus::Purple, SectorStatus::Green, SectorStatus::None],
                 lap: SectorStatus::Red,
             },
+            Payload::Revs(200),
         ] {
             let f = frame(p);
             let g = round_trip(&f);

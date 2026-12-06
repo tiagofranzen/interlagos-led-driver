@@ -1,11 +1,11 @@
 // Encoder for the UDP frame the Pico expects. The byte layout is defined (and tested) in
-// firmware/src/telemetry.rs; keep this file in step with it. Little endian, version 2.
+// firmware/src/telemetry.rs; keep this file in step with it. Little endian, version 3.
 using System;
 using System.Collections.Generic;
 
 namespace Interlagos.SimHub
 {
-    public enum LedMode : byte { Position = 0, Field = 1, Flags = 2, Sectors = 3 }
+    public enum LedMode : byte { Position = 0, Field = 1, Flags = 2, Sectors = 3, Revs = 4 }
 
     public enum LedFlag : byte { None = 0, Green, Yellow, Red, Blue, White, Checkered, Black, SafetyCar, VirtualSafetyCar }
 
@@ -28,7 +28,7 @@ namespace Interlagos.SimHub
                           int sector, int sectorCount, double sector2Start, double sector3Start)
         {
             var b = Buf;
-            b[0] = 2;
+            b[0] = 3;
             b[1] = (byte)mode;
             b[2] = seq++;
             b[3] = (byte)(inPit ? 1 : 0);
@@ -68,6 +68,13 @@ namespace Interlagos.SimHub
         public void AddSectors(SectorStatus s1, SectorStatus s2, SectorStatus s3, SectorStatus lap)
         {
             Buf[Length++] = (byte)s1; Buf[Length++] = (byte)s2; Buf[Length++] = (byte)s3; Buf[Length++] = (byte)lap;
+        }
+
+        /// <summary>Revs mode: the rev-light level, 0 (lights off) to 255 (every light lit).</summary>
+        public void AddRevs(double level)
+        {
+            if (double.IsNaN(level)) level = 0;
+            Buf[Length++] = (byte)(Math.Max(0, Math.Min(1, level)) * 255.0 + 0.5);
         }
 
         void PutU16(int off, int v)

@@ -13,7 +13,7 @@ namespace Interlagos.SimHub
     {
         public string Host { get; set; } = "192.168.178.198";
         public int Port { get; set; } = 5005;
-        public string Mode { get; set; } = "position";   // position | field | flags | sectors
+        public string Mode { get; set; } = "position";   // position | field | flags | sectors | revs
         public int Version { get; set; } = 1;
 
         public LedMode ParsedMode
@@ -25,6 +25,7 @@ namespace Interlagos.SimHub
                     case "field": return LedMode.Field;
                     case "flags": return LedMode.Flags;
                     case "sectors": return LedMode.Sectors;
+                    case "revs": return LedMode.Revs;
                     default: return LedMode.Position;
                 }
             }
@@ -73,14 +74,15 @@ namespace Interlagos.SimHub
         }
 
         // ------------------------------------------------------------------ page
-        static readonly string[] ModeValues = { "position", "field", "flags", "sectors" };
-        static readonly string[] ModeLabels = { "Position", "All cars", "Flags", "Sector times" };
+        static readonly string[] ModeValues = { "position", "field", "flags", "sectors", "revs" };
+        static readonly string[] ModeLabels = { "Position", "All cars", "Flags", "Sector times", "Rev lights" };
         static readonly string[] ModeHints =
         {
             "Your car, smoothed between updates.",
             "Every car as a dot in its own colour (same colours as the Hideous map). Assetto Corsa EVO: needs one full lap of your own on each track first, to learn its shape.",
             "The current flag over the whole strip, per sector where the game provides it.",
             "Sector colours as on a timing screen: purple overall best, green personal best, yellow slower, red invalid.",
+            "Your car with the rev lights: the comet turns green, yellow, red as the revs rise, and its tail grows longer.",
         };
 
         public Control GetWPFSettingsControl(PluginManager pluginManager)

@@ -56,6 +56,19 @@ namespace Interlagos.SimHub
             try { return n.GetType().GetMethod("GetRawDataObject")?.Invoke(n, null); } catch { return null; }
         }
 
+        /// <summary>
+        /// How far the car's rev lights are lit, 0..1. SimHub's own rev-bar percent (CarSettings_CurrentDisplayedRPMPercent,
+        /// 0..100, already scaled to the car's shift-light range) when the game has it, else plain Rpms / MaxRpm.
+        /// </summary>
+        public static double RevLevel(object n)
+        {
+            var pct = D(Get(n, "CarSettings_CurrentDisplayedRPMPercent"));
+            if (pct.HasValue) return Math.Max(0, Math.Min(1, pct.Value / 100.0));
+            double max = Num(n, "MaxRpm");
+            var rpm = D(Get(n, "Rpms"));
+            return max > 0 && rpm.HasValue ? Math.Max(0, Math.Min(1, rpm.Value / max)) : 0;
+        }
+
         public static object Graphics(object n) { return Get(Raw(n), "Graphics"); }
 
         // ------------------------------------------------------------------ per game

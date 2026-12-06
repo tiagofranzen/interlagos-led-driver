@@ -28,7 +28,7 @@ frames over UDP: your lap position, every car, flags, or sector times. **Read `d
 
 ```
 cd sender && cargo test                                   # protocol, smoothing, rendering (host)
-cd sender && cargo run -- <pico-ip> --mode field          # modes: position field flags sectors
+cd sender && cargo run -- <pico-ip> --mode field          # modes: position field flags sectors revs
 scripts/build.sh                                          # bootloader + app into build/ (needs rustup target thumbv6m-none-eabi, llvm-tools)
 scripts/first-flash.sh                                    # USB, board in BOOTSEL: bootloader + app (also recovery)
 scripts/ota.sh <pico-ip>                                  # WiFi update of the app

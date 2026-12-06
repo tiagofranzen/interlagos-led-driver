@@ -25,6 +25,10 @@ const DOT_RADIUS: f32 = 1.0;
 /// The player's car is drawn in white; the pit lane dims it.
 const PLAYER_RGB: [u8; 3] = [255, 255, 255];
 const PIT_GAIN: f32 = 0.25;
+/// Revs mode: the comet grows from `TAIL_PIXELS` at idle to this many pixels at the limiter.
+const REV_TRAIL_PIXELS: f32 = 12.0;
+/// Time constant of the smoothing applied to the rev level.
+const REV_SMOOTHING_S: f32 = 0.03;
 
 pub type Strip = [RGB8; NUM_LEDS];
 
@@ -64,6 +68,9 @@ pub struct Scene {
     sector_yellow: u8,
     sectors: [SectorStatus; 3],
     lap_status: SectorStatus,
+    /// Rev-light level, 0.0 ..= 1.0: `rev_target` is what arrived, `rev` follows it.
+    rev_target: f32,
+    rev: f32,
     cars: [CarSlot; MAX_CARS],
     epoch: u8,
     /// Rounding error carried from frame to frame for each channel (temporal dithering).
@@ -83,6 +90,8 @@ impl Scene {
             sector_yellow: 0,
             sectors: [SectorStatus::None; 3],
             lap_status: SectorStatus::None,
+            rev_target: 0.0,
+            rev: 0.0,
             cars: [EMPTY_SLOT; MAX_CARS],
             epoch: 0,
             residual: [[0.0; 3]; NUM_LEDS],
@@ -124,6 +133,7 @@ impl Scene {
                 self.sectors = *sectors;
                 self.lap_status = *lap;
             }
+            Payload::Revs(level) => self.rev_target = *level as f32 / 255.0,
         }
     }
 
@@ -157,6 +167,8 @@ impl Scene {
 
     pub fn step(&mut self, dt_s: f32) {
         self.player.step(dt_s);
+        // Revs move fast: follow them closely, just enough to take the steps out of 60 Hz updates.
+        self.rev += (self.rev_target - self.rev) * (dt_s / (REV_SMOOTHING_S + dt_s));
         for slot in self.cars.iter_mut().filter(|s| s.live) {
             slot.tracker.step(dt_s);
         }
@@ -173,9 +185,14 @@ impl Scene {
             }
             Mode::Flags => self.draw_flags(strip, now_ms),
             Mode::Sectors => self.draw_sectors(strip),
+            Mode::Revs => {}
         }
         let gain = if self.in_pit { PIT_GAIN } else { 1.0 };
-        splat(strip, self.player.position(), PLAYER_RGB, gain, TAIL_PIXELS, AHEAD_PIXELS);
+        if self.mode == Mode::Revs {
+            rev_comet(strip, self.player.position(), self.rev, gain);
+        } else {
+            splat(strip, self.player.position(), PLAYER_RGB, gain, TAIL_PIXELS, AHEAD_PIXELS);
+        }
         self.quantise(strip);
     }
 
@@ -290,6 +307,7 @@ fn frame_mode(payload: &Payload) -> Mode {
         Payload::Field(_) => Mode::Field,
         Payload::Flags { .. } => Mode::Flags,
         Payload::Sectors { .. } => Mode::Sectors,
+        Payload::Revs(_) => Mode::Revs,
     }
 }
 
@@ -303,6 +321,47 @@ fn status_colour(status: SectorStatus, gain: f32) -> ([u8; 3], f32) {
         SectorStatus::Green => ([0, 220, 40], gain),
         SectorStatus::Yellow => (YELLOW, gain),
         SectorStatus::Red => ([255, 0, 0], gain),
+    }
+}
+
+/// Rev-light colour at `level` (0.0 ..= 1.0): green, through yellow, to red.
+fn rev_colour(level: f32) -> [u8; 3] {
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const RED: [u8; 3] = [255, 0, 0];
+    let mix = |a: [u8; 3], b: [u8; 3], t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        [0, 1, 2].map(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t + 0.5) as u8)
+    };
+    if level < 0.6 {
+        GREEN
+    } else if level < 0.85 {
+        mix(GREEN, YELLOW, (level - 0.6) / 0.25)
+    } else {
+        mix(YELLOW, RED, (level - 0.85) / 0.15)
+    }
+}
+
+/// The player's comet in rev-light colours. The head, at the car, shows the current rev
+/// level; the trail grows with the revs and runs back through the colours to green, like
+/// the lights of a rev bar lighting up one after the other.
+fn rev_comet(strip: &mut Strip, pos: f32, level: f32, gain: f32) {
+    let n = NUM_LEDS as f32;
+    let level = level.clamp(0.0, 1.0);
+    let trail = TAIL_PIXELS + level * (REV_TRAIL_PIXELS - TAIL_PIXELS);
+    let x = pos * n - 0.5;
+    for (i, pixel) in strip.iter_mut().enumerate() {
+        let d = x - i as f32;
+        // Shortest distance on the ring: positive when the pixel is behind the car.
+        let d = d - n * floor(d / n + 0.5);
+        let (w, at) = if d >= 0.0 {
+            let along = 1.0 - d / trail;
+            (along, level * along)
+        } else {
+            (1.0 + d / AHEAD_PIXELS, level)
+        };
+        if w > 0.0 {
+            add(pixel, rev_colour(at), w * w * gain);
+        }
     }
 }
 
@@ -438,6 +497,28 @@ mod tests {
         assert_eq!(s[10], RGB8::default(), "separator");
         assert!(s[12].g > 0 && s[12].r == 0, "green");
         assert!(s[25].r > 0 && s[25].g == 0, "red");
+    }
+
+    #[test]
+    fn revs_comet_grows_and_turns_from_green_to_red() {
+        let drawn = |level: u8| {
+            let mut scene = Scene::new();
+            scene.rev = level as f32 / 255.0; // already settled
+            scene.apply(&frame(Payload::Revs(level)), 0);
+            scene.rev = level as f32 / 255.0;
+            let mut s = strip();
+            scene.draw(&mut s, 0);
+            s
+        };
+        // frame() puts the car at 0.5, i.e. the head is near pixel 15.
+        let idle = drawn(0);
+        let limiter = drawn(255);
+        assert!(idle.iter().all(|p| p.r == 0), "idle is green only");
+        assert!(lit(&limiter).len() > lit(&idle).len(), "trail grows with the revs");
+        let head = limiter[15]; // frame() puts the car at 0.5: the centre of pixel 15
+        assert!(head.r == MAX_BRIGHTNESS && head.g == 0, "head is red at the limiter: {head:?}");
+        assert!(limiter.iter().any(|p| p.g > 0 && p.r == 0), "trail end is still green");
+        assert!(limiter.iter().any(|p| p.g > 0 && p.r > 0), "and yellow in between");
     }
 
     #[test]

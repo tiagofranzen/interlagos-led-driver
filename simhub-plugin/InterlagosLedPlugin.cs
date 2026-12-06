@@ -1,7 +1,7 @@
 // Interlagos LED — SimHub plugin.
 // On every SimHub update while a game runs, one UDP frame (see Frame.cs and firmware/src/telemetry.rs) goes to the Pico W
 // that drives the LED strip. The mode chosen on the settings page decides what the frame carries:
-//   Position (you), Field (every car), Flags, Sectors (timing colours).
+//   Position (you), Field (every car), Flags, Sectors (timing colours), Revs (your comet in rev-light colours).
 // SimHub calls DataUpdate at most 60 times a second; the Pico smooths and extrapolates between frames.
 // Values are read by property name, so a game that lacks one just leaves that part of the strip dark. Diagnostics.cs says which.
 using System;
@@ -81,6 +81,9 @@ namespace Interlagos.SimHub
                     int yellowMask;
                     LedFlag flag = flags.Read(n, game, sectors.Count, out yellowMask);
                     frame.AddFlags(flag, yellowMask);
+                    break;
+                case LedMode.Revs:
+                    frame.AddRevs(Sim.RevLevel(n));
                     break;
                 case LedMode.Sectors:
                     times.Update(n, sector, sectors.Count);

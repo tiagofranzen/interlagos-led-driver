@@ -20,6 +20,7 @@ namespace Interlagos.SimHub
             "Sector1LastLapTime", "Sector2LastLapTime", "Sector3LastLapTime",
             "IsLapValid", "LapInvalidated", "LastLapTime", "BestLapTime", "SessionFastestLapTime",
             "Flag_Red", "Flag_Black", "Flag_Yellow", "Flag_Blue", "Flag_Checkered", "Flag_White", "Flag_Green", "Flag_Name",
+            "CarSettings_CurrentDisplayedRPMPercent", "Rpms", "MaxRpm",
             "Opponents",
         };
 
